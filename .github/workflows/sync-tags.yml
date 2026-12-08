@@ -51,35 +51,34 @@ jobs:
         run: |
           python3 - <<'PYEOF'
           import json, os, subprocess
+
           up = os.environ['UPSTREAM_REPO']
           repo = os.environ['GITHUB_REPOSITORY']
-          def gh(path):
-              p = subprocess.run(['gh', 'api', path, '--paginate'], capture_output=True, text=True)
+
+          def gh_json(path):
+              p = subprocess.run(['gh', 'api', path], capture_output=True, text=True)
               if p.returncode != 0:
                   raise SystemExit(p.stderr)
-              txt = p.stdout.strip()
-              dec = json.JSONDecoder()
-              items, i = [], 0
-              while i < len(txt):
-                  obj, end = dec.raw_decode(txt, i)
-                  items.extend(obj if isinstance(obj, list) else [obj])
-                  i = end
-                  while i < len(txt) and txt[i] in ' 
-	':
-                      i += 1
-              return items
-          ups = gh('repos/%s/releases?per_page=100' % up)
-          have = set(r['tag_name'] for r in gh('repos/%s/releases?per_page=100' % repo))
+              return json.loads(p.stdout)
+
+          ups = gh_json('repos/%s/releases?per_page=100' % up)
+          have = set(r['tag_name'] for r in gh_json('repos/%s/releases?per_page=100' % repo))
+
           n = 0
           for r in ups:
               tag = r.get('tag_name')
               if not tag or tag in have:
                   continue
-              payload = json.dumps({'tag_name': tag, 'name': r.get('name') or tag,
-                                    'body': r.get('body') or '', 'draft': False,
-                                    'prerelease': bool(r.get('prerelease'))})
-              p = subprocess.run(['gh', 'api', 'repos/%s/releases' % repo, '-X', 'POST', '--input', '-'],
-                                 input=payload, capture_output=True, text=True)
+              payload = json.dumps({
+                  'tag_name': tag,
+                  'name': r.get('name') or tag,
+                  'body': r.get('body') or '',
+                  'draft': False,
+                  'prerelease': bool(r.get('prerelease')),
+              })
+              p = subprocess.run(
+                  ['gh', 'api', 'repos/%s/releases' % repo, '-X', 'POST', '--input', '-'],
+                  input=payload, capture_output=True, text=True)
               if p.returncode == 0:
                   n += 1
                   print('created release:', tag)
