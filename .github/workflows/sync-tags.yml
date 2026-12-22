@@ -1,7 +1,7 @@
 name: Sync upstream tags and release notes
 on:
   schedule:
-    - cron: '0 3 * * *'
+    - cron: '0 1,16 * * *'
   workflow_dispatch:
 
 jobs:
