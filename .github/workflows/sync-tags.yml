@@ -19,70 +19,136 @@ jobs:
           git remote add upstream https://github.com/N1nEmAn/sapper-v2.git
           git fetch upstream --tags --prune-tags --force
 
-      - name: Create missing tags via REST API
+      - name: Disable inherited workflows
         env:
           GH_TOKEN: ${{ secrets.TAG_SYNC }}
         run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::TAG_SYNC secret is not set; skipping workflow cleanup"
+            exit 0
+          fi
           repo="${{ github.repository }}"
+          gh api "repos/$repo/actions/workflows" --paginate \
+            --jq '.workflows[] | select(.path != ".github/workflows/sync-tags.yml" and .state == "active") | .id' \
+          | while read -r id; do
+              gh api -X PUT "repos/$repo/actions/workflows/$id/disable" >/dev/null && echo "disabled workflow $id"
+            done
+
+      - name: Sync tags (create missing, update moved)
+        env:
+          GH_TOKEN: ${{ secrets.TAG_SYNC }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::TAG_SYNC secret is not set; skipping tag sync"
+            exit 0
+          fi
+          repo="${{ github.repository }}"
+          remote="https://x-access-token:${GH_TOKEN}@github.com/${repo}.git"
           for tag in $(git tag --list); do
-            if gh api "repos/$repo/git/ref/tags/$tag" >/dev/null 2>&1; then
-              continue
-            fi
             sha=$(git rev-parse "$tag")
-            if gh api "repos/$repo/git/refs" -f "ref=refs/tags/$tag" -f "sha=$sha" >/dev/null 2>&1; then
-              echo "created tag: $tag"
+            existing=$(gh api "repos/$repo/git/ref/tags/$tag" --jq '.object.sha' 2>/dev/null || true)
+            if [ "$existing" = "$sha" ]; then
               continue
             fi
-            git push origin "$sha:refs/heads/_tag-sync-staging" --force >/dev/null 2>&1 || true
-            if gh api "repos/$repo/git/refs" -f "ref=refs/tags/$tag" -f "sha=$sha" >/dev/null 2>&1; then
-              echo "created tag (after staging): $tag"
+            if [ -n "$existing" ]; then
+              if gh api -X PATCH "repos/$repo/git/refs/tags/$tag" -f "sha=$sha" -F force=true >/dev/null 2>&1; then
+                echo "updated tag: $tag"
+                continue
+              fi
             else
-              echo "::warning::failed to create tag $tag"
+              if gh api "repos/$repo/git/refs" -f "ref=refs/tags/$tag" -f "sha=$sha" >/dev/null 2>&1; then
+                echo "created tag: $tag"
+                continue
+              fi
+            fi
+            # fallback: push the tag directly with the PAT (uploads objects the fork does not have yet)
+            if git push -q "$remote" "refs/tags/$tag:refs/tags/$tag" --force 2>/dev/null; then
+              echo "pushed tag: $tag"
+            else
+              echo "::warning::failed to sync tag $tag"
             fi
           done
-          if git ls-remote --exit-code --heads origin _tag-sync-staging >/dev/null 2>&1; then
-            git push origin --delete _tag-sync-staging >/dev/null 2>&1 || true
-          fi
 
       - name: Sync release notes (text only, no assets)
         env:
           GH_TOKEN: ${{ secrets.TAG_SYNC }}
           UPSTREAM_REPO: N1nEmAn/sapper-v2
         run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::TAG_SYNC secret is not set; skipping release sync"
+            exit 0
+          fi
           python3 - <<'PYEOF'
           import json, os, subprocess
 
           up = os.environ['UPSTREAM_REPO']
           repo = os.environ['GITHUB_REPOSITORY']
 
+          def gh_api(path, method='GET', payload=None):
+              cmd = ['gh', 'api', path]
+              if method != 'GET':
+                  cmd += ['-X', method]
+              if payload is not None:
+                  cmd += ['--input', '-']
+              return subprocess.run(cmd, input=(json.dumps(payload) if payload is not None else None),
+                                    capture_output=True, text=True)
+
           def gh_json(path):
-              p = subprocess.run(['gh', 'api', path], capture_output=True, text=True)
+              p = gh_api(path)
               if p.returncode != 0:
                   raise SystemExit(p.stderr)
               return json.loads(p.stdout)
 
-          ups = gh_json('repos/%s/releases?per_page=100' % up)
-          have = set(r['tag_name'] for r in gh_json('repos/%s/releases?per_page=100' % repo))
+          def list_all(path):
+              out = []
+              page = 1
+              while True:
+                  sep = '&' if '?' in path else '?'
+                  chunk = gh_json(path + '%sper_page=100&page=%d' % (sep, page))
+                  if not chunk:
+                      break
+                  out += chunk
+                  if len(chunk) < 100:
+                      break
+                  page += 1
+              return out
 
-          n = 0
+          ups = list_all('repos/%s/releases' % up)
+          have = {r['tag_name']: r for r in list_all('repos/%s/releases' % repo)}
+
+          created = updated = skipped = 0
           for r in ups:
               tag = r.get('tag_name')
-              if not tag or tag in have:
+              if not tag:
                   continue
-              payload = json.dumps({
-                  'tag_name': tag,
-                  'name': r.get('name') or tag,
-                  'body': r.get('body') or '',
-                  'draft': False,
-                  'prerelease': bool(r.get('prerelease')),
-              })
-              p = subprocess.run(
-                  ['gh', 'api', 'repos/%s/releases' % repo, '-X', 'POST', '--input', '-'],
-                  input=payload, capture_output=True, text=True)
+              name = r.get('name') or ''
+              body = r.get('body') or ''
+              pre = bool(r.get('prerelease'))
+              cur = have.get(tag)
+              if cur is not None:
+                  if (cur.get('name') or '') == name and (cur.get('body') or '') == body and bool(cur.get('prerelease')) == pre:
+                      continue
+                  p = gh_api('repos/%s/releases/%d' % (repo, cur['id']), 'PATCH',
+                             {'name': name, 'body': body, 'prerelease': pre})
+                  if p.returncode == 0:
+                      updated += 1
+                      print('updated release:', tag)
+                  else:
+                      print('::warning::update release %s failed: %s' % (tag, p.stderr.strip()[:160]))
+                  continue
+              # Only create a release when its tag already exists in this repo;
+              # otherwise GitHub would auto-create the tag at the default branch HEAD.
+              ref = gh_api('repos/%s/git/ref/tags/%s' % (repo, tag))
+              if ref.returncode != 0:
+                  skipped += 1
+                  print('::warning::skip release %s: tag missing in fork' % tag)
+                  continue
+              p = gh_api('repos/%s/releases' % repo, 'POST',
+                         {'tag_name': tag, 'name': name, 'body': body, 'draft': False, 'prerelease': pre})
               if p.returncode == 0:
-                  n += 1
+                  created += 1
                   print('created release:', tag)
               else:
-                  print('::warning::release %s failed: %s' % (tag, p.stderr.strip()[:160]))
-          print('release notes synced:', n)
+                  print('::warning::create release %s failed: %s' % (tag, p.stderr.strip()[:160]))
+          print('release notes synced: created=%d updated=%d skipped=%d' % (created, updated, skipped))
           PYEOF
