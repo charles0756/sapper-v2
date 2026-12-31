@@ -126,7 +126,9 @@ jobs:
               pre = bool(r.get('prerelease'))
               cur = have.get(tag)
               if cur is not None:
-                  if (cur.get('name') or '') == name and (cur.get('body') or '') == body and bool(cur.get('prerelease')) == pre:
+                  cur_name = cur.get('name') or ''
+                  name_ok = (cur_name == name) or (name == '' and cur_name == tag)
+                  if name_ok and (cur.get('body') or '') == body and bool(cur.get('prerelease')) == pre:
                       continue
                   p = gh_api('repos/%s/releases/%d' % (repo, cur['id']), 'PATCH',
                              {'name': name, 'body': body, 'prerelease': pre})
